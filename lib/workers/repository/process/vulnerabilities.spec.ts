@@ -1415,6 +1415,156 @@ describe('workers/repository/process/vulnerabilities', () => {
       ]);
     });
 
+    // Shape of the GitHub-reviewed record: one `affected` entry per release line
+    const gradleCoreVulnerability: Osv.Vulnerability = {
+      id: 'GHSA-w78c-w6vf-rw82',
+      modified: '',
+      aliases: ['CVE-2026-22816'],
+      affected: [
+        {
+          package: {
+            name: 'org.gradle:gradle-core',
+            ecosystem: 'Maven',
+            purl: 'pkg:maven/org.gradle/gradle-core',
+          },
+          ranges: [
+            {
+              type: 'ECOSYSTEM',
+              events: [{ introduced: '0' }, { fixed: '8.14.4' }],
+            },
+          ],
+        },
+        {
+          package: {
+            name: 'org.gradle:gradle-core',
+            ecosystem: 'Maven',
+            purl: 'pkg:maven/org.gradle/gradle-core',
+          },
+          ranges: [
+            {
+              type: 'ECOSYSTEM',
+              events: [{ introduced: '9.0.0' }, { fixed: '9.3.0' }],
+            },
+          ],
+        },
+      ],
+    };
+
+    it('creates vulnerability alert for the gradle wrapper using gradle-core', async () => {
+      const packageFiles: Record<string, PackageFile[]> = {
+        'gradle-wrapper': [
+          {
+            deps: [
+              {
+                depName: 'gradle',
+                packageName: 'gradle',
+                currentValue: '8.3',
+                datasource: 'gradle-version',
+                versioning: 'gradle',
+              },
+            ],
+            packageFile: 'gradle/wrapper/gradle-wrapper.properties',
+          },
+        ],
+      };
+
+      getVulnerabilitiesMock.mockResolvedValueOnce([gradleCoreVulnerability]);
+
+      await vulnerabilities.appendVulnerabilityPackageRules(
+        config,
+        packageFiles,
+      );
+
+      expect(getVulnerabilitiesMock).toHaveBeenCalledWith(
+        'Maven',
+        'org.gradle:gradle-core',
+      );
+      expect(logger.logger.debug).toHaveBeenCalledWith(
+        'Vulnerability GHSA-w78c-w6vf-rw82 affects gradle 8.3',
+      );
+
+      expect(config.packageRules).toHaveLength(1);
+      expect(config.packageRules).toMatchObject([
+        {
+          matchDatasources: ['gradle-version'],
+          matchPackageNames: ['gradle'],
+          matchCurrentVersion: '/^\\x38\\.3$/',
+          versioning: 'gradle',
+          allowedVersions: '[8.14.4,)',
+          isVulnerabilityAlert: true,
+        },
+      ]);
+    });
+
+    it('uses the fix of the release line for a gradle version set on setup-gradle', async () => {
+      const packageFiles: Record<string, PackageFile[]> = {
+        'github-actions': [
+          {
+            deps: [
+              {
+                depName: 'gradle',
+                packageName: 'gradle/gradle',
+                currentValue: '9.1.0',
+                datasource: 'gradle-version',
+                versioning: 'gradle',
+              },
+            ],
+            packageFile: '.github/workflows/build.yml',
+          },
+        ],
+      };
+
+      getVulnerabilitiesMock.mockResolvedValueOnce([gradleCoreVulnerability]);
+
+      await vulnerabilities.appendVulnerabilityPackageRules(
+        config,
+        packageFiles,
+      );
+
+      expect(config.packageRules).toHaveLength(1);
+      expect(config.packageRules).toMatchObject([
+        {
+          matchDatasources: ['gradle-version'],
+          matchPackageNames: ['gradle/gradle'],
+          matchCurrentVersion: '/^\\x39\\.1\\.0$/',
+          allowedVersions: '[9.3.0,)',
+          isVulnerabilityAlert: true,
+        },
+      ]);
+    });
+
+    it('creates no vulnerability alert for a fixed gradle version', async () => {
+      const packageFiles: Record<string, PackageFile[]> = {
+        'gradle-wrapper': [
+          {
+            deps: [
+              {
+                depName: 'gradle',
+                packageName: 'gradle',
+                currentValue: '9.3.0',
+                datasource: 'gradle-version',
+                versioning: 'gradle',
+              },
+            ],
+            packageFile: 'gradle/wrapper/gradle-wrapper.properties',
+          },
+        ],
+      };
+
+      getVulnerabilitiesMock.mockResolvedValueOnce([gradleCoreVulnerability]);
+
+      await vulnerabilities.appendVulnerabilityPackageRules(
+        config,
+        packageFiles,
+      );
+
+      expect(getVulnerabilitiesMock).toHaveBeenCalledWith(
+        'Maven',
+        'org.gradle:gradle-core',
+      );
+      expect(config.packageRules).toHaveLength(0);
+    });
+
     it('does not apply go stdlib toolchain remediation to the module go directive', async () => {
       const packageFiles: Record<string, PackageFile[]> = {
         gomod: [
@@ -1485,6 +1635,7 @@ describe('workers/repository/process/vulnerabilities', () => {
         allowedVersions?: string;
       } = await applyPackageRules({
         packageRules: config.packageRules,
+        manager: 'gomod',
         depName: 'go',
         packageName: 'go',
         depType: 'toolchain',
@@ -1498,6 +1649,7 @@ describe('workers/repository/process/vulnerabilities', () => {
       const golangDep: PackageRuleInputConfig & { allowedVersions?: string } =
         await applyPackageRules({
           packageRules: config.packageRules,
+          manager: 'gomod',
           depName: 'go',
           packageName: 'go',
           depType: 'golang',
@@ -1639,6 +1791,7 @@ describe('workers/repository/process/vulnerabilities', () => {
         const dep: PackageRuleInputConfig & { allowedVersions?: string } =
           await applyPackageRules({
             packageRules: config.packageRules,
+            manager: 'npm',
             ...semver,
             lockedVersion,
             versioning: 'npm',
@@ -1707,6 +1860,7 @@ describe('workers/repository/process/vulnerabilities', () => {
         const res: PackageRuleInputConfig & { allowedVersions?: string } =
           await applyPackageRules({
             packageRules: config.packageRules,
+            manager: 'npm',
             ...dep,
             versioning: 'npm',
           });
@@ -1857,6 +2011,85 @@ describe('workers/repository/process/vulnerabilities', () => {
           isVulnerabilityAlert: true,
         },
       ]);
+    });
+
+    it('keeps the versioning of a cargo dependency when a custom manager holds the same crate', async () => {
+      // Custom managers come last, so without matchManagers the regex rule would win.
+      const packageFiles: Record<string, PackageFile[]> = {
+        cargo: [
+          {
+            deps: [
+              {
+                depName: 'serde_json',
+                packageName: 'serde_json',
+                currentValue: '1.0',
+                lockedVersion: '1.0.154',
+                datasource: 'crate',
+              },
+            ],
+            packageFile: 'Cargo.toml',
+          },
+        ],
+        regex: [
+          {
+            deps: [
+              {
+                depName: 'serde_json',
+                packageName: 'serde_json',
+                currentValue: '1.0.154',
+                versioning: 'semver',
+                datasource: 'crate',
+              },
+            ],
+            packageFile: 'Cargo.lock',
+          },
+        ],
+      };
+      getVulnerabilitiesMock.mockResolvedValue([
+        {
+          id: 'RUSTSEC-2026-0649',
+          modified: '',
+          affected: [
+            {
+              package: { ecosystem: 'crates.io', name: 'serde_json' },
+              ranges: [
+                {
+                  type: 'SEMVER',
+                  events: [{ introduced: '0.0.0-0' }, { fixed: '1.0.157' }],
+                },
+              ],
+            },
+          ],
+        },
+      ]);
+
+      await vulnerabilities.appendVulnerabilityPackageRules(
+        config,
+        packageFiles,
+      );
+
+      function dep(manager: string, currentValue: string, versioning: string) {
+        return applyPackageRules({
+          ...config,
+          manager,
+          datasource: 'crate',
+          depName: 'serde_json',
+          packageName: 'serde_json',
+          currentValue,
+          lockedVersion: '1.0.154',
+          versioning,
+        });
+      }
+      await expect(dep('cargo', '1.0', 'cargo')).resolves.toMatchObject({
+        versioning: 'cargo',
+        allowedVersions: '>= 1.0.157',
+        isVulnerabilityAlert: true,
+      });
+      await expect(dep('regex', '1.0.154', 'semver')).resolves.toMatchObject({
+        versioning: 'semver',
+        allowedVersions: '>= 1.0.157',
+        isVulnerabilityAlert: true,
+      });
     });
 
     it('proposes a fresh security fix immediately despite minimumReleaseAge', async () => {
